@@ -4,6 +4,7 @@ import inspect
 import json
 import os
 import re
+import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from typing import Any, Optional, Union
@@ -348,19 +349,55 @@ class AbstractKeepVariableServer(ABC):
 
 
 class KeepVariableDummyRedisServer(AbstractKeepVariableServer):
-    def __init__(self, host="localhost"):
+    def __init__(self, host: str = "localhost", storage_file: str = "kv_storage.json"):
         self.host = host
-        self.storage = {}
-        
+        self.storage_file = storage_file
+        self.storage: dict[str, str] = {}
+        self._load_storage()
+
+    def _load_storage(self) -> None:
+        if not os.path.isfile(self.storage_file):
+            return
+
         try:
-            if os.path.isfile("kv_storage.json"):
-                with open("kv_storage.json") as file:
-                    json_string = file.read()
-                    json_dict = json.loads(json_string)
-                    self.storage = {key: json.dumps(value) for key, value in json_dict.items()}
+            with open(self.storage_file, encoding="utf-8") as file:
+                json_string = file.read()
+            if not json_string.strip():
+                self.storage = {}
+                return
+            json_dict = json.loads(json_string)
+            if isinstance(json_dict, dict):
+                self.storage = {
+                    storage_key: json.dumps(storage_value)
+                    for storage_key, storage_value in json_dict.items()
+                }
         except json.decoder.JSONDecodeError as e:
-            print("Keepvariable error, json loading failed - check whether json data is not corrupt: "+str(e))
-            self.storage={}
+            print(
+                "Keepvariable error, json loading failed - check whether json data is not corrupt: "
+                + str(e)
+            )
+
+    def _save_storage(self) -> None:
+        file_dict: dict[str, Any] = {}
+        for storage_key, storage_value in self.storage.items():
+            if isinstance(storage_value, str):
+                try:
+                    file_dict[storage_key] = json.loads(storage_value)
+                except json.JSONDecodeError:
+                    file_dict[storage_key] = storage_value
+            else:
+                file_dict[storage_key] = storage_value
+
+        storage_dir = os.path.dirname(os.path.abspath(self.storage_file))
+        fd, tmp_path = tempfile.mkstemp(dir=storage_dir, prefix=".kv_storage_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                json.dump(file_dict, tmp_file, ensure_ascii=False)
+            os.replace(tmp_path, self.storage_file)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
 
     def lock(self, *args, **kwargs) -> RedisLock:
         """Create a fake lock, which does nothing but allows KeepVariableDummyRedisServer to conform to the interface."""
@@ -380,51 +417,22 @@ class KeepVariableDummyRedisServer(AbstractKeepVariableServer):
             **kwargs) -> dict[str, str]:
         additional_params = {} if additional_params is None else additional_params
 
-        value = self.parse_saved_value(value, additional_params)
-        self.storage[key] = value
+        serialized_value = self.parse_saved_value(value, additional_params)
+        self._load_storage()
+        self.storage[key] = serialized_value
+        self._save_storage()
 
-        with open("kv_storage.json", "w") as file:
-            
-            json_key_value_pairs=[]
-            for key, value in self.storage.items():
-                if "screenshot" in key: #Temporary hotfix - TODO: solve properly!
-                    json_key_value_pairs.append(f'"{key}": "{value}"')
-                else:
-                    json_key_value_pairs.append(f'"{key}": {value}')
-            final_json = "{" + ", ".join(
-                json_key_value_pairs
-                #f'"{key}": {value}' for key, value in self.storage.items()
-            ) + "}"
-            file.write(final_json)
+        return {key: serialized_value}
 
-        return {key: value}
+    def get(self, key: str) -> Optional[Union[dict, pd.DataFrame, np.ndarray, datetime.datetime]]:
+        self._load_storage()
+        value = self.storage.get(key)
 
-    def get(self, key: str) -> Union[dict, pd.DataFrame, np.ndarray, datetime.datetime]:
-        
-        encoded_value = None
-        try:
-            if os.path.isfile("kv_storage.json"):
-                with open("kv_storage.json") as file:
-                    json_string = file.read()
-                    json_dict = json.loads(json_string)
-                    stored_value = json_dict.get(key)
-                    encoded_value=json.dumps(stored_value)
-                    
-        except json.decoder.JSONDecodeError as e:
-            print("Keepvariable error in get(), json loading failed - check whether json data is not corrupt: "+str(e))
-        
-        if encoded_value is not None:
-            decoded_value = self.decode_loaded_value(encoded_value)
-        
-            
-        else:
-            value = self.storage.get(key)
-            # Do not move this condition to decode_loaded_value(), it only deals with missing keys
-            if value is None:
-                return None
-    
-            decoded_value = self.decode_loaded_value(value)
-        return decoded_value
+        # Do not move this condition to decode_loaded_value(), it only deals with missing keys
+        if value is None:
+            return None
+
+        return self.decode_loaded_value(value)
 
     def json_mset(self, name: str, params: dict, *args, **kwargs) -> None:
         """Set multiple keys in a JSON document.
@@ -439,6 +447,7 @@ class KeepVariableDummyRedisServer(AbstractKeepVariableServer):
         e.g.
         params = {"$.is_saved"=true, "$.status"=SomeEnum.COMPLETED.value}
         """
+        self._load_storage()
         json_obj = self.decode_loaded_value(self.storage[name]) if name in self.storage else {}
 
         for json_path, value in params.items():
@@ -485,6 +494,8 @@ class KeepVariableDummyRedisServer(AbstractKeepVariableServer):
             are_ignored_keywords_occuring = any(x in record_name for x in ignored_keywords)
             return (are_ignored_keywords_occuring)
 
+        self._load_storage()
+
         if ignored_keywords is None:
             ignored_keywords = ["index", "pk", "lock"]
 
@@ -525,6 +536,7 @@ class KeepVariableDummyRedisServer(AbstractKeepVariableServer):
 
     def arrlen(self, name: str, path: str, **kwargs) -> Optional[int]:
         try:
+            self._load_storage()
             json_obj = self.decode_loaded_value(self.storage[name]) if name in self.storage else {}
 
             element, final_key = access_element_by_path(json_obj, path)
@@ -541,6 +553,7 @@ class KeepVariableDummyRedisServer(AbstractKeepVariableServer):
 
     def arrappend(self, name: str, path: str, objects: Iterable, **kwargs) -> Optional[int]:
         try:
+            self._load_storage()
             json_obj = self.decode_loaded_value(self.storage[name]) if name in self.storage else {}
 
             element, final_key = access_element_by_path(json_obj, path)
@@ -569,13 +582,22 @@ class KeepVariableDummyRedisServer(AbstractKeepVariableServer):
         :return: list of found key names
         :rtype: list[str]
         """
+        self._load_storage()
         # Convert glob-style pattern to regex
         match_pattern = match_string.replace("*", ".*").replace("?", ".")
         results = [key for key in self.storage.keys() if re.search(match_pattern, key)]
         return results
 
     def delete(self, *names: str, **kwargs) -> int:
-        return sum(1 for name in names if self.storage.pop(name, None))
+        self._load_storage()
+        deleted = 0
+        for name in names:
+            if name in self.storage:
+                del self.storage[name]
+                deleted += 1
+        if deleted > 0:
+            self._save_storage()
+        return deleted
 
 
 class KeepVariableRedisServer(AbstractKeepVariableServer):
